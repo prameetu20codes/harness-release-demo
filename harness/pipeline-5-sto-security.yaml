@@ -1,0 +1,475 @@
+pipeline:
+  name: STO Security Demo
+  identifier: sto_security_demo
+  projectIdentifier: testproj
+  orgIdentifier: testprameet
+  description: End-to-end Security Testing Orchestration demo for product-catalog
+  tags:
+    module: sto
+  variables:
+    - name: fail_on_severity
+      type: String
+      description: Severity that fails the scan steps (critical, high, medium, low, info, none). Keep none for a demo run that always reaches the gate.
+      required: false
+      value: <+input>.default(none).allowedValues(none,critical,high,medium,low)
+    - name: image_repo
+      type: String
+      description: Docker Hub repository to build, scan and run
+      required: false
+      value: prameet2025/release-app
+  properties:
+    ci:
+      codebase:
+        connectorRef: harnesstesting
+        repoName: harness-release-demo
+        build: <+input>
+        sparseCheckout: []
+  stages:
+    - stage:
+        name: Code Security
+        identifier: code_security
+        description: Secrets, SAST, SCA and IaC scans across the repository, deduplicated in STO.
+        type: SecurityTests
+        spec:
+          cloneCodebase: true
+          caching:
+            enabled: false
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec: {}
+          sharedPaths:
+            - /shared/scan_results
+          execution:
+            steps:
+              - parallel:
+                  - step:
+                      type: Gitleaks
+                      name: Secrets - Gitleaks
+                      identifier: secrets_gitleaks
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: repository
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                      timeout: 15m
+                  - step:
+                      type: Semgrep
+                      name: SAST - Semgrep
+                      identifier: sast_semgrep
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: repository
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                      timeout: 15m
+                  - step:
+                      type: OsvScanner
+                      name: SCA - OSV Scanner
+                      identifier: sca_osv
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: repository
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                      timeout: 15m
+                  - step:
+                      type: Owasp
+                      name: SCA - OWASP Dependency-Check
+                      identifier: sca_owasp
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: repository
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                          args:
+                            cli: "--disableYarnAudit --disableOssIndex"
+                      timeout: 30m
+                      failureStrategies:
+                        - onFailure:
+                            errors:
+                              - AllErrors
+                            action:
+                              type: Ignore
+                  - step:
+                      type: Checkov
+                      name: IaC - Checkov
+                      identifier: iac_checkov
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: repository
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                      timeout: 15m
+        failureStrategies:
+          - onFailure:
+              errors:
+                - Connectivity
+                - Timeout
+              action:
+                type: Retry
+                spec:
+                  retryCount: 1
+                  retryIntervals:
+                    - 10s
+                  onRetryFailure:
+                    action:
+                      type: MarkAsFailure
+          - onFailure:
+              errors:
+                - AllErrors
+              action:
+                type: MarkAsFailure
+    - stage:
+        name: Build and Scan Image
+        identifier: build_and_scan
+        description: Unit tests, build and push, container scans with two engines, SBOM.
+        type: CI
+        spec:
+          cloneCodebase: true
+          caching:
+            enabled: false
+            paths: []
+          buildIntelligence:
+            enabled: false
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec: {}
+          execution:
+            steps:
+              - step:
+                  type: Run
+                  name: Unit Tests
+                  identifier: unit_tests
+                  spec:
+                    connectorRef: ffdockerconnector
+                    image: maven:3.9-eclipse-temurin-17
+                    shell: Sh
+                    command: |-
+                      cd app
+                      mvn -B test
+                    reports:
+                      type: JUnit
+                      spec:
+                        paths:
+                          - app/target/surefire-reports/*.xml
+                  timeout: 15m
+              - step:
+                  type: BuildAndPushDockerRegistry
+                  name: Build and Push Image
+                  identifier: build_and_push_image
+                  spec:
+                    connectorRef: ffdockerconnector
+                    repo: <+pipeline.variables.image_repo>
+                    tags:
+                      - sto-<+pipeline.sequenceId>
+                    caching: true
+                    dockerfile: app/Dockerfile
+                    context: app
+                    buildArgs:
+                      APP_VERSION: sto-<+pipeline.sequenceId>
+                  timeout: 20m
+              - parallel:
+                  - step:
+                      type: AquaTrivy
+                      name: Container - Aqua Trivy
+                      identifier: container_trivy
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: container
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                        privileged: true
+                        image:
+                          type: docker_v2
+                          domain: docker.io
+                          name: <+pipeline.variables.image_repo>
+                          tag: sto-<+pipeline.sequenceId>
+                          access_id: prameet2025
+                          access_token: <+secrets.getValue("docker-pat-new")>
+                        sbom:
+                          format: spdx-json
+                      timeout: 15m
+                  - step:
+                      type: Grype
+                      name: Container - Grype
+                      identifier: container_grype
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          type: container
+                          detection: auto
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                        privileged: true
+                        image:
+                          type: docker_v2
+                          domain: docker.io
+                          name: <+pipeline.variables.image_repo>
+                          tag: sto-<+pipeline.sequenceId>
+                          access_id: prameet2025
+                          access_token: <+secrets.getValue("docker-pat-new")>
+                      timeout: 15m
+                  - step:
+                      type: SscaOrchestration
+                      name: Generate SBOM - Syft
+                      identifier: generate_sbom
+                      spec:
+                        mode: generation
+                        tool:
+                          type: Syft
+                          spec:
+                            format: spdx-json
+                        source:
+                          type: docker
+                          spec:
+                            connector: ffdockerconnector
+                            image: <+pipeline.variables.image_repo>:sto-<+pipeline.sequenceId>
+                        resources:
+                          limits:
+                            memory: 500Mi
+                            cpu: "0.5"
+                      timeout: 15m
+    - stage:
+        name: DAST
+        identifier: dast
+        description: Start the image just built as a background service and attack it with ZAP and Nikto.
+        type: SecurityTests
+        spec:
+          cloneCodebase: false
+          caching:
+            enabled: false
+          platform:
+            os: Linux
+            arch: Amd64
+          runtime:
+            type: Cloud
+            spec: {}
+          execution:
+            steps:
+              - step:
+                  type: Background
+                  name: App Under Test
+                  identifier: appundertest
+                  spec:
+                    connectorRef: ffdockerconnector
+                    image: <+pipeline.variables.image_repo>:sto-<+pipeline.sequenceId>
+                    envVariables:
+                      SPRING_JPA_HIBERNATE_DDL_AUTO: create
+                      APP_ENVIRONMENT: sto-dast
+                    portBindings:
+                      "8080": "8080"
+              - step:
+                  type: Run
+                  name: Wait For App
+                  identifier: wait_for_app
+                  spec:
+                    connectorRef: ffdockerconnector
+                    image: curlimages/curl:8.11.1
+                    shell: Sh
+                    command: |-
+                      # Background steps are reachable by step identifier on Harness Cloud; localhost is a fallback.
+                      # The identifier has no underscore: Tomcat rejects a Host header containing "_" with HTTP 400.
+                      # Do not "exit 0" on success: Harness collects output variables after the script ends,
+                      # and an early exit skips that, which leaves APP_HOST empty for ZAP and Nikto.
+                      APP_HOST=""
+                      for i in $(seq 1 60); do
+                        for host in appundertest localhost; do
+                          if curl -fsS "http://$host:8080/actuator/health" >/dev/null 2>&1; then
+                            APP_HOST=$host
+                            break 2
+                          fi
+                        done
+                        sleep 3
+                      done
+                      if [ -z "$APP_HOST" ]; then
+                        echo "App did not become healthy in 3 minutes"
+                        exit 1
+                      fi
+                      echo "App is up on $APP_HOST after ${i} tries"
+                      curl -fsS "http://$APP_HOST:8080/version"; echo
+                      export APP_HOST
+                    outputVariables:
+                      - name: APP_HOST
+                  timeout: 5m
+                  failureStrategies:
+                    - onFailure:
+                        errors:
+                          - AllErrors
+                        action:
+                          type: MarkAsSuccess
+              - parallel:
+                  - step:
+                      type: Zap
+                      name: DAST - ZAP
+                      identifier: dast_zap
+                      spec:
+                        mode: orchestration
+                        config: standard
+                        target:
+                          name: product-catalog-dast
+                          type: instance
+                          variant: sto-<+pipeline.sequenceId>
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                        instance:
+                          domain: <+execution.steps.wait_for_app.output.outputVariables.APP_HOST>
+                          protocol: http
+                          port: 8080
+                          path: /
+                      timeout: 30m
+                  - step:
+                      type: Nikto
+                      name: DAST - Nikto
+                      identifier: dast_nikto
+                      spec:
+                        mode: orchestration
+                        config: default
+                        target:
+                          name: product-catalog-dast
+                          type: instance
+                          variant: sto-<+pipeline.sequenceId>
+                        advanced:
+                          log:
+                            level: info
+                          fail_on_severity: <+pipeline.variables.fail_on_severity>
+                        instance:
+                          domain: <+execution.steps.wait_for_app.output.outputVariables.APP_HOST>
+                          protocol: http
+                          port: 8080
+                          path: /
+                      timeout: 20m
+              - step:
+                  type: Run
+                  name: Security Summary
+                  identifier: security_summary
+                  spec:
+                    connectorRef: ffdockerconnector
+                    image: alpine:3.20
+                    shell: Sh
+                    command: |-
+                      # Every STO step exposes CRITICAL, HIGH, MEDIUM, LOW, NEW_CRITICAL, ... as output variables.
+                      printf '%-28s %8s %6s %6s %12s\n' SCANNER CRITICAL HIGH MEDIUM NEW_CRITICAL
+                      row() { printf '%-28s %8s %6s %6s %12s\n' "$1" "${2:-0}" "${3:-0}" "${4:-0}" "${5:-0}"; }
+                      row Gitleaks     "$GL_C" "$GL_H" "$GL_M" "$GL_N"
+                      row Semgrep      "$SG_C" "$SG_H" "$SG_M" "$SG_N"
+                      row "OSV Scanner" "$OSV_C" "$OSV_H" "$OSV_M" "$OSV_N"
+                      row Checkov      "$CK_C" "$CK_H" "$CK_M" "$CK_N"
+                      row "Aqua Trivy"  "$TV_C" "$TV_H" "$TV_M" "$TV_N"
+                      row Grype        "$GR_C" "$GR_H" "$GR_M" "$GR_N"
+                      row ZAP          "$ZP_C" "$ZP_H" "$ZP_M" "$ZP_N"
+                      row Nikto        "$NK_C" "$NK_H" "$NK_M" "$NK_N"
+                      TOTAL_CRITICAL=0
+                      for v in "$GL_C" "$SG_C" "$OSV_C" "$CK_C" "$TV_C" "$GR_C" "$ZP_C" "$NK_C"; do
+                        case "$v" in ''|*[!0-9]*) v=0;; esac
+                        TOTAL_CRITICAL=$((TOTAL_CRITICAL + v))
+                      done
+                      export TOTAL_CRITICAL
+                      echo "Total critical findings across scanners: $TOTAL_CRITICAL"
+                    envVariables:
+                      GL_C: <+pipeline.stages.code_security.spec.execution.steps.secrets_gitleaks.output.outputVariables.CRITICAL>
+                      GL_H: <+pipeline.stages.code_security.spec.execution.steps.secrets_gitleaks.output.outputVariables.HIGH>
+                      GL_M: <+pipeline.stages.code_security.spec.execution.steps.secrets_gitleaks.output.outputVariables.MEDIUM>
+                      GL_N: <+pipeline.stages.code_security.spec.execution.steps.secrets_gitleaks.output.outputVariables.NEW_CRITICAL>
+                      SG_C: <+pipeline.stages.code_security.spec.execution.steps.sast_semgrep.output.outputVariables.CRITICAL>
+                      SG_H: <+pipeline.stages.code_security.spec.execution.steps.sast_semgrep.output.outputVariables.HIGH>
+                      SG_M: <+pipeline.stages.code_security.spec.execution.steps.sast_semgrep.output.outputVariables.MEDIUM>
+                      SG_N: <+pipeline.stages.code_security.spec.execution.steps.sast_semgrep.output.outputVariables.NEW_CRITICAL>
+                      OSV_C: <+pipeline.stages.code_security.spec.execution.steps.sca_osv.output.outputVariables.CRITICAL>
+                      OSV_H: <+pipeline.stages.code_security.spec.execution.steps.sca_osv.output.outputVariables.HIGH>
+                      OSV_M: <+pipeline.stages.code_security.spec.execution.steps.sca_osv.output.outputVariables.MEDIUM>
+                      OSV_N: <+pipeline.stages.code_security.spec.execution.steps.sca_osv.output.outputVariables.NEW_CRITICAL>
+                      CK_C: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.CRITICAL>
+                      CK_H: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.HIGH>
+                      CK_M: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.MEDIUM>
+                      CK_N: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.NEW_CRITICAL>
+                      TV_C: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.CRITICAL>
+                      TV_H: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.HIGH>
+                      TV_M: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.MEDIUM>
+                      TV_N: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.NEW_CRITICAL>
+                      GR_C: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.CRITICAL>
+                      GR_H: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.HIGH>
+                      GR_M: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.MEDIUM>
+                      GR_N: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.NEW_CRITICAL>
+                      ZP_C: <+execution.steps.dast_zap.output.outputVariables.CRITICAL>
+                      ZP_H: <+execution.steps.dast_zap.output.outputVariables.HIGH>
+                      ZP_M: <+execution.steps.dast_zap.output.outputVariables.MEDIUM>
+                      ZP_N: <+execution.steps.dast_zap.output.outputVariables.NEW_CRITICAL>
+                      NK_C: <+execution.steps.dast_nikto.output.outputVariables.CRITICAL>
+                      NK_H: <+execution.steps.dast_nikto.output.outputVariables.HIGH>
+                      NK_M: <+execution.steps.dast_nikto.output.outputVariables.MEDIUM>
+                      NK_N: <+execution.steps.dast_nikto.output.outputVariables.NEW_CRITICAL>
+                    outputVariables:
+                      - name: TOTAL_CRITICAL
+                  when:
+                    stageStatus: All
+                  timeout: 5m
+    - stage:
+        name: Security Gate
+        identifier: security_gate
+        description: Security sign-off, needed only when critical findings exist.
+        type: Approval
+        when:
+          pipelineStatus: Success
+          condition: <+pipeline.stages.dast.spec.execution.steps.security_summary.output.outputVariables.TOTAL_CRITICAL> != "0"
+        spec:
+          execution:
+            steps:
+              - step:
+                  type: HarnessApproval
+                  name: Security Sign-off
+                  identifier: security_signoff
+                  spec:
+                    approvalMessage: |-
+                      STO found <+pipeline.stages.dast.spec.execution.steps.security_summary.output.outputVariables.TOTAL_CRITICAL> critical issue(s) in image <+pipeline.variables.image_repo>:sto-<+pipeline.sequenceId>.
+                      Review them in this execution's Vulnerabilities tab (or Security Testing Orchestration > Issues),
+                      add exemptions for accepted risks, then approve or reject the release.
+                    includePipelineExecutionHistory: true
+                    isAutoRejectEnabled: false
+                    approvers:
+                      userGroups:
+                        - productcatalogdevug
+                      minimumCount: 1
+                      disallowPipelineExecutor: false
+                    approverInputs: []
+                  timeout: 1d

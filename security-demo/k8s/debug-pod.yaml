@@ -1,0 +1,25 @@
+# Intentionally insecure manifest for the STO IaC demo (Checkov). Never applied.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog-debug
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: catalog-debug
+  template:
+    metadata:
+      labels:
+        app: catalog-debug
+    spec:
+      hostNetwork: true
+      containers:
+        - name: debug
+          image: ubuntu:latest
+          command: ["sleep", "infinity"]
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            allowPrivilegeEscalation: true

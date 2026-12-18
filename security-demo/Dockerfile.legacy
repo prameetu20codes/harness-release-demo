@@ -1,0 +1,7 @@
+# Intentionally weak Dockerfile for the STO IaC demo (Checkov). Compare with app/Dockerfile,
+# which uses a pinned distroless base and runs as non-root. Never built.
+FROM eclipse-temurin:latest
+ADD https://example.com/legacy-service.jar /opt/app.jar
+RUN apt-get update && apt-get install -y curl
+EXPOSE 8080 22
+ENTRYPOINT ["java", "-jar", "/opt/app.jar"]
