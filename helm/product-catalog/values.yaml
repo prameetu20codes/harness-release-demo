@@ -36,6 +36,7 @@ ingress:
 # Harness syncs from its Secret Manager (never hardcoded in the chart).
 database:
   url: jdbc:postgresql://postgres:5432/catalog
+  # Name of the K8s Secret to reference (not a credential value); user/password are read from it via secretKeyRef.
   existingSecret: product-catalog-db
   userKey: DB_USER
   passwordKey: DB_PASSWORD
