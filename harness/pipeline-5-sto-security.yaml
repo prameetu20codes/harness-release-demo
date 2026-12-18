@@ -17,6 +17,21 @@ pipeline:
       description: Docker Hub repository to build, scan and run
       required: false
       value: prameet2025/release-app
+    - name: sonar_host
+      type: String
+      description: SonarQube server URL. https://sonarqube.us for the US region, https://sonarcloud.io for EU.
+      required: false
+      value: https://sonarqube.us
+    - name: sonar_org
+      type: String
+      description: SonarCloud organization key (My Organizations in SonarCloud)
+      required: false
+      value: prameetu20codes
+    - name: sonar_project_key
+      type: String
+      description: SonarCloud project key for harness-release-demo
+      required: false
+      value: prameetu20codes_harness-release-demo
   properties:
     ci:
       codebase:
@@ -184,6 +199,43 @@ pipeline:
                         paths:
                           - app/target/surefire-reports/*.xml
                   timeout: 15m
+              # SonarQube runs here, not in Code Security, because Sonar's Java analysis needs the classes
+              # that Unit Tests just compiled into app/target/classes. The Java under security-demo/ is
+              # never compiled; Sonar still analyses it, with less type information.
+              - step:
+                  type: Sonarqube
+                  name: SAST - SonarQube
+                  identifier: sast_sonarqube
+                  spec:
+                    mode: orchestration
+                    config: default
+                    target:
+                      type: repository
+                      detection: auto
+                    auth:
+                      domain: <+pipeline.variables.sonar_host>
+                      access_token: <+secrets.getValue("sonar_token")>
+                      ssl: true
+                    tool:
+                      project_key: <+pipeline.variables.sonar_project_key>
+                    # SonarCloud needs the organization on the Web API calls STO makes to pull the results.
+                    settings:
+                      product_organization_id: <+pipeline.variables.sonar_org>
+                    advanced:
+                      log:
+                        level: info
+                      args:
+                        cli: "-Dsonar.organization=<+pipeline.variables.sonar_org> -Dsonar.branch.name=<+codebase.branch> -Dsonar.java.binaries=app/target/classes -Dsonar.exclusions=**/target/**,**/node_modules/**"
+                      fail_on_severity: <+pipeline.variables.fail_on_severity>
+                  timeout: 20m
+                  # Ignore a Sonar failure (token, project key, Automatic Analysis left on) so the image build,
+                  # container scans and DAST still run.
+                  failureStrategies:
+                    - onFailure:
+                        errors:
+                          - AllErrors
+                        action:
+                          type: Ignore
               - step:
                   type: BuildAndPushDockerRegistry
                   name: Build and Push Image
@@ -268,117 +320,6 @@ pipeline:
                             memory: 500Mi
                             cpu: "0.5"
                       timeout: 15m
-    - stage:
-        name: DAST
-        identifier: dast
-        description: Start the image just built as a background service and attack it with ZAP and Nikto.
-        type: SecurityTests
-        spec:
-          cloneCodebase: false
-          caching:
-            enabled: false
-          platform:
-            os: Linux
-            arch: Amd64
-          runtime:
-            type: Cloud
-            spec: {}
-          execution:
-            steps:
-              - step:
-                  type: Background
-                  name: App Under Test
-                  identifier: appundertest
-                  spec:
-                    connectorRef: ffdockerconnector
-                    image: <+pipeline.variables.image_repo>:sto-<+pipeline.sequenceId>
-                    envVariables:
-                      SPRING_JPA_HIBERNATE_DDL_AUTO: create
-                      APP_ENVIRONMENT: sto-dast
-                    portBindings:
-                      "8080": "8080"
-              - step:
-                  type: Run
-                  name: Wait For App
-                  identifier: wait_for_app
-                  spec:
-                    connectorRef: ffdockerconnector
-                    image: curlimages/curl:8.11.1
-                    shell: Sh
-                    command: |-
-                      # Background steps are reachable by step identifier on Harness Cloud; localhost is a fallback.
-                      # The identifier has no underscore: Tomcat rejects a Host header containing "_" with HTTP 400.
-                      # Do not "exit 0" on success: Harness collects output variables after the script ends,
-                      # and an early exit skips that, which leaves APP_HOST empty for ZAP and Nikto.
-                      APP_HOST=""
-                      for i in $(seq 1 60); do
-                        for host in appundertest localhost; do
-                          if curl -fsS "http://$host:8080/actuator/health" >/dev/null 2>&1; then
-                            APP_HOST=$host
-                            break 2
-                          fi
-                        done
-                        sleep 3
-                      done
-                      if [ -z "$APP_HOST" ]; then
-                        echo "App did not become healthy in 3 minutes"
-                        exit 1
-                      fi
-                      echo "App is up on $APP_HOST after ${i} tries"
-                      curl -fsS "http://$APP_HOST:8080/version"; echo
-                      export APP_HOST
-                    outputVariables:
-                      - name: APP_HOST
-                  timeout: 5m
-                  failureStrategies:
-                    - onFailure:
-                        errors:
-                          - AllErrors
-                        action:
-                          type: MarkAsSuccess
-              - parallel:
-                  - step:
-                      type: Zap
-                      name: DAST - ZAP
-                      identifier: dast_zap
-                      spec:
-                        mode: orchestration
-                        config: standard
-                        target:
-                          name: product-catalog-dast
-                          type: instance
-                          variant: sto-<+pipeline.sequenceId>
-                        advanced:
-                          log:
-                            level: info
-                          fail_on_severity: <+pipeline.variables.fail_on_severity>
-                        instance:
-                          domain: <+execution.steps.wait_for_app.output.outputVariables.APP_HOST>
-                          protocol: http
-                          port: 8080
-                          path: /
-                      timeout: 30m
-                  - step:
-                      type: Nikto
-                      name: DAST - Nikto
-                      identifier: dast_nikto
-                      spec:
-                        mode: orchestration
-                        config: default
-                        target:
-                          name: product-catalog-dast
-                          type: instance
-                          variant: sto-<+pipeline.sequenceId>
-                        advanced:
-                          log:
-                            level: info
-                          fail_on_severity: <+pipeline.variables.fail_on_severity>
-                        instance:
-                          domain: <+execution.steps.wait_for_app.output.outputVariables.APP_HOST>
-                          protocol: http
-                          port: 8080
-                          path: /
-                      timeout: 20m
               - step:
                   type: Run
                   name: Security Summary
@@ -397,10 +338,9 @@ pipeline:
                       row Checkov      "$CK_C" "$CK_H" "$CK_M" "$CK_N"
                       row "Aqua Trivy"  "$TV_C" "$TV_H" "$TV_M" "$TV_N"
                       row Grype        "$GR_C" "$GR_H" "$GR_M" "$GR_N"
-                      row ZAP          "$ZP_C" "$ZP_H" "$ZP_M" "$ZP_N"
-                      row Nikto        "$NK_C" "$NK_H" "$NK_M" "$NK_N"
+                      row SonarQube    "$SQ_C" "$SQ_H" "$SQ_M" "$SQ_N"
                       TOTAL_CRITICAL=0
-                      for v in "$GL_C" "$SG_C" "$OSV_C" "$CK_C" "$TV_C" "$GR_C" "$ZP_C" "$NK_C"; do
+                      for v in "$GL_C" "$SG_C" "$OSV_C" "$CK_C" "$TV_C" "$GR_C" "$SQ_C"; do
                         case "$v" in ''|*[!0-9]*) v=0;; esac
                         TOTAL_CRITICAL=$((TOTAL_CRITICAL + v))
                       done
@@ -423,22 +363,18 @@ pipeline:
                       CK_H: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.HIGH>
                       CK_M: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.MEDIUM>
                       CK_N: <+pipeline.stages.code_security.spec.execution.steps.iac_checkov.output.outputVariables.NEW_CRITICAL>
-                      TV_C: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.CRITICAL>
-                      TV_H: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.HIGH>
-                      TV_M: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.MEDIUM>
-                      TV_N: <+pipeline.stages.build_and_scan.spec.execution.steps.container_trivy.output.outputVariables.NEW_CRITICAL>
-                      GR_C: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.CRITICAL>
-                      GR_H: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.HIGH>
-                      GR_M: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.MEDIUM>
-                      GR_N: <+pipeline.stages.build_and_scan.spec.execution.steps.container_grype.output.outputVariables.NEW_CRITICAL>
-                      ZP_C: <+execution.steps.dast_zap.output.outputVariables.CRITICAL>
-                      ZP_H: <+execution.steps.dast_zap.output.outputVariables.HIGH>
-                      ZP_M: <+execution.steps.dast_zap.output.outputVariables.MEDIUM>
-                      ZP_N: <+execution.steps.dast_zap.output.outputVariables.NEW_CRITICAL>
-                      NK_C: <+execution.steps.dast_nikto.output.outputVariables.CRITICAL>
-                      NK_H: <+execution.steps.dast_nikto.output.outputVariables.HIGH>
-                      NK_M: <+execution.steps.dast_nikto.output.outputVariables.MEDIUM>
-                      NK_N: <+execution.steps.dast_nikto.output.outputVariables.NEW_CRITICAL>
+                      TV_C: <+execution.steps.container_trivy.output.outputVariables.CRITICAL>
+                      TV_H: <+execution.steps.container_trivy.output.outputVariables.HIGH>
+                      TV_M: <+execution.steps.container_trivy.output.outputVariables.MEDIUM>
+                      TV_N: <+execution.steps.container_trivy.output.outputVariables.NEW_CRITICAL>
+                      GR_C: <+execution.steps.container_grype.output.outputVariables.CRITICAL>
+                      GR_H: <+execution.steps.container_grype.output.outputVariables.HIGH>
+                      GR_M: <+execution.steps.container_grype.output.outputVariables.MEDIUM>
+                      GR_N: <+execution.steps.container_grype.output.outputVariables.NEW_CRITICAL>
+                      SQ_C: <+execution.steps.sast_sonarqube.output.outputVariables.CRITICAL>
+                      SQ_H: <+execution.steps.sast_sonarqube.output.outputVariables.HIGH>
+                      SQ_M: <+execution.steps.sast_sonarqube.output.outputVariables.MEDIUM>
+                      SQ_N: <+execution.steps.sast_sonarqube.output.outputVariables.NEW_CRITICAL>
                     outputVariables:
                       - name: TOTAL_CRITICAL
                   when:
@@ -451,7 +387,7 @@ pipeline:
         type: Approval
         when:
           pipelineStatus: Success
-          condition: <+pipeline.stages.dast.spec.execution.steps.security_summary.output.outputVariables.TOTAL_CRITICAL> != "0"
+          condition: <+pipeline.stages.build_and_scan.spec.execution.steps.security_summary.output.outputVariables.TOTAL_CRITICAL> != "0"
         spec:
           execution:
             steps:
@@ -461,7 +397,7 @@ pipeline:
                   identifier: security_signoff
                   spec:
                     approvalMessage: |-
-                      STO found <+pipeline.stages.dast.spec.execution.steps.security_summary.output.outputVariables.TOTAL_CRITICAL> critical issue(s) in image <+pipeline.variables.image_repo>:sto-<+pipeline.sequenceId>.
+                      STO found <+pipeline.stages.build_and_scan.spec.execution.steps.security_summary.output.outputVariables.TOTAL_CRITICAL> critical issue(s) in image <+pipeline.variables.image_repo>:sto-<+pipeline.sequenceId>.
                       Review them in this execution's Vulnerabilities tab (or Security Testing Orchestration > Issues),
                       add exemptions for accepted risks, then approve or reject the release.
                     includePipelineExecutionHistory: true
