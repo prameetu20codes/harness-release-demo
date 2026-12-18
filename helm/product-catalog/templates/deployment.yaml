@@ -19,6 +19,7 @@ spec:
         {{- include "product-catalog.selectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "product-catalog.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automount | default false }}
       {{- if or .Values.dockercfg .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- if .Values.dockercfg }}

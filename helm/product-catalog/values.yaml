@@ -16,6 +16,8 @@ imagePullSecrets: []
 serviceAccount:
   create: true
   name: ""
+  # The app does not call the Kubernetes API; set true only if it must.
+  automount: false
 
 environment: local
 appVersion: "dev"

@@ -31,6 +31,8 @@ spec:
       labels:
         app: postgres
     spec:
+      # Postgres does not call the Kubernetes API; do not mount an API token.
+      automountServiceAccountToken: false
       containers:
         - name: postgres
           image: postgres:16
